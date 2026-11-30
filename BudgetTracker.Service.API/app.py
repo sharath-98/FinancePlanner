@@ -435,6 +435,25 @@ def investment_income():
     return jsonify(investment_service().income(body.get('year'), body.get('owner')))
 
 
+@app.route('/dividendDetails', methods=['POST'])
+def dividend_details():
+    """{"year": 2026, "owner": "SCP" | "SJ" | null}: each dividend with its stock, shares held then and per-share amount."""
+    body = json_body()
+    return jsonify(investment_service().dividend_details(body.get('year'), body.get('owner')))
+
+
+@app.route('/investmentAccountChoices', methods=['GET'])
+def investment_account_choices():
+    """Savings categories not set up yet, and the income / debt categories they can be linked to."""
+    return jsonify(investment_service().account_choices())
+
+
+@app.route('/saveInvestmentAccount', methods=['POST'])
+def save_investment_account():
+    """{"account": {"category_id", "kind", "institution", "income_category_id", "debt_category_id", "beneficiary"}}."""
+    return jsonify(investment_service().save_account(require_field(json_body(), 'account')))
+
+
 @app.route('/investmentOptions', methods=['GET'])
 def investment_options():
     """Accounts, what each holds, dividend categories and known symbols (for the Transactions page)."""
