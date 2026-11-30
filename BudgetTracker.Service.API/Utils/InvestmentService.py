@@ -28,6 +28,9 @@ from Utils.RequestUtil import ApiError, parse_amount, parse_client_date, parse_i
 CENT = Decimal("0.01")
 ZERO = Decimal("0")
 HOLDINGS_KINDS = ("brokerage", "crypto")
+ACCOUNT_KINDS = ("brokerage", "crypto", "cash", "retirement", "hsa", "property", "metal", "other", "child")
+# Savings categories whose name contains one of these become a child's account automatically.
+CHILD_ACCOUNT_PATTERNS = ("%529%", "%njbest%", "%trump%")
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,19}$")
 COINGECKO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{0,99}$")
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -39,6 +42,7 @@ GROUPS = [  # (key, label, kinds) in display order
     ("hsa", "HSA", ("hsa",)),
     ("property", "Real estate", ("property",)),
     ("other", "Gold & other", ("metal", "other")),
+    ("children", "Children", ("child",)),
 ]
 
 
@@ -100,17 +104,40 @@ class InvestmentService:
     # Loading
     # ==================================================================
 
+    def _auto_add_child_accounts(self):
+        """New Savings categories named like "Fidelity (529) - Maya" (529, NJBEST, Trump) become a child's
+        account, with the child's name from the end of the category name. Adds only what is missing."""
+        self.cur.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = 'budgets' "
+            "AND table_name = 'investment_accounts' AND column_name = 'beneficiary'"
+        )
+        if self.cur.fetchone() is None:      # Database/phase6_children.sql not run yet
+            return
+        self.cur.execute(
+            "INSERT INTO budgets.investment_accounts (category_id, kind, tracks_holdings, institution, beneficiary) "
+            "SELECT c.id, 'child', false, "
+            "CASE WHEN c.name ILIKE '%%fidelity%%' THEN 'Fidelity' WHEN c.name ILIKE '%%njbest%%' THEN 'NJBEST' END, "
+            "NULLIF(trim(regexp_replace(c.name, '^.*[-–]\\s*', '')), '') "
+            "FROM budgets.categories c "
+            "WHERE c.type = 'saving' AND (c.name ILIKE ANY(%s)) "
+            "AND NOT EXISTS (SELECT 1 FROM budgets.investment_accounts a WHERE a.category_id = c.id) "
+            "RETURNING category_id",
+            (list(CHILD_ACCOUNT_PATTERNS),),
+        )
+        if self.cur.fetchall():
+            self.conn.commit()
+
     def _accounts(self):
         self.cur.execute(
             "SELECT a.category_id, c.name AS account_name, c.user_id, a.kind, a.tracks_holdings, a.institution, "
-            "a.income_category_id, a.debt_category_id, ic.name AS income_name "
+            "a.income_category_id, a.debt_category_id, ic.name AS income_name, a.beneficiary "
             "FROM budgets.investment_accounts a "
             "JOIN budgets.categories c ON c.id = a.category_id "
             "LEFT JOIN budgets.categories ic ON ic.id = a.income_category_id "
             "ORDER BY a.category_id"
         )
         keys = ("category_id", "name", "user_id", "kind", "tracks_holdings", "institution",
-                "income_category_id", "debt_category_id", "income_name")
+                "income_category_id", "debt_category_id", "income_name", "beneficiary")
         return {r[0]: dict(zip(keys, r)) for r in self.cur.fetchall()}
 
     def _account(self, category_id, name="category_id"):
@@ -277,6 +304,7 @@ class InvestmentService:
     # ==================================================================
 
     def summary(self):
+        self._auto_add_child_accounts()
         accounts = self._accounts()
         ids = list(accounts)
         income_ids = [a["income_category_id"] for a in accounts.values() if a["income_category_id"]]
@@ -289,7 +317,8 @@ class InvestmentService:
         loans = self._loans(accounts)
         year_start = date(self.today.year, 1, 1)
 
-        cards, totals = [], {"value": ZERO, "put_in": ZERO, "scp": ZERO, "sj": ZERO}
+        cards, totals = [], {"value": ZERO, "put_in": ZERO, "scp": ZERO, "sj": ZERO, "children": ZERO}
+        by_child = {}
         for cid, a in accounts.items():
             contributions = saving.get(cid, [])
             put_in_records = sum((x[1] for x in contributions), ZERO)
@@ -298,6 +327,8 @@ class InvestmentService:
             inc = income.get(a["income_category_id"], []) if a["income_category_id"] else []
             card = {
                 "category_id": cid, "name": a["name"], "owner": owner_of(a["user_id"]), "kind": a["kind"],
+                "beneficiary": a["beneficiary"],
+                "income_category_id": a["income_category_id"], "debt_category_id": a["debt_category_id"],
                 "institution": a["institution"], "tracks_holdings": a["tracks_holdings"],
                 "income_category": a["income_name"],
                 "income_total": money(sum((x[1] for x in inc), ZERO)),
@@ -361,7 +392,12 @@ class InvestmentService:
             if card["value"] is not None:
                 v = Decimal(str(card["value"]))
                 totals["value"] += v
-                totals["scp" if card["owner"] == "SCP" else "sj"] += v
+                if card["kind"] == "child":
+                    totals["children"] += v        # a child's account: not counted as SCP's or SJ's
+                    child = card["beneficiary"] or "Child"
+                    by_child[child] = by_child.get(child, ZERO) + v
+                else:
+                    totals["scp" if card["owner"] == "SCP" else "sj"] += v
             if card["put_in"] is not None and card["value"] is not None:
                 totals["put_in"] += Decimal(str(card["put_in"]))
             cards.append(card)
@@ -382,7 +418,8 @@ class InvestmentService:
                 "gain": money(totals["value"] - totals["put_in"]),
                 "gain_pct": round(float((totals["value"] - totals["put_in"]) / totals["put_in"] * 100), 2)
                 if totals["put_in"] > 0 else None,
-                "scp": money(totals["scp"]), "sj": money(totals["sj"]),
+                "scp": money(totals["scp"]), "sj": money(totals["sj"]), "children": money(totals["children"]),
+                "by_child": [{"name": n, "value": money(v)} for n, v in sorted(by_child.items())],
                 "dividends_this_year": earned["totals"]["dividends"],
                 "interest_this_year": earned["totals"]["interest"],
                 "estimated_accounts": sum(1 for c in cards if c["estimated"]),
@@ -521,6 +558,69 @@ class InvestmentService:
                        "all_time_interest": money(all_time["interest"])},
         }
 
+    def dividend_details(self, year=None, owner=None):
+        """Each dividend payment: date, stock, account, shares held on that date, per-share amount.
+
+        Shares held on a date = opening lots acquired by then + buys - sells up to that date.
+        A starting lot without an acquired_date is counted as already held; rows relying on one are
+        marked approximate. Needs the acquired_date column (Database/phase6_dividend_details.sql)."""
+        year = parse_int(year if year is not None else self.today.year, "year", minimum=2000, maximum=2100)
+        if owner not in (None, "", "SCP", "SJ"):
+            raise ApiError("owner must be SCP or SJ.")
+        self.cur.execute(
+            "SELECT t.id, t.date, t.amount, i.symbol, i.category_id, c.name AS account_name, c.user_id "
+            "FROM budgets.investment_income i "
+            "JOIN budgets.transactions t ON t.id = i.transaction_id "
+            "JOIN budgets.categories c ON c.id = i.category_id "
+            "WHERE t.date >= %s AND t.date <= %s ORDER BY t.date, i.symbol, t.id",
+            (date(year, 1, 1), min(date(year, 12, 31), self.today)),
+        )
+        payments = [r for r in self.cur.fetchall() if not owner or owner_of(r[6]) == owner]
+        self.cur.execute(
+            "SELECT category_id, symbol, side, quantity, trade_date, acquired_date "
+            "FROM budgets.investment_trades ORDER BY trade_date, id"
+        )
+        trades = {}
+        for cid, symbol, side, qty, trade_date, acquired in self.cur.fetchall():
+            trades.setdefault((cid, symbol), []).append((side, Decimal(qty), trade_date, acquired))
+
+        rows, months = [], {}
+        for tx_id, day, amount, symbol, cid, account, user_id in payments:
+            held, approx, known = ZERO, False, False
+            for side, qty, trade_date, acquired in trades.get((cid, symbol), []):
+                if side == "opening":
+                    known = True
+                    if acquired is None:
+                        held += qty
+                        approx = True
+                    elif acquired <= day:
+                        held += qty
+                elif trade_date <= day:
+                    known = True
+                    held += qty if side == "buy" else -qty
+            amount = Decimal(amount)
+            shares = held if known and held > 0 else None
+            row = {
+                "transaction_id": tx_id, "date": iso(day), "month": f"{day.year}-{day.month:02d}",
+                "symbol": symbol, "account": account, "owner": owner_of(user_id),
+                "amount": money(amount),
+                "shares": float(shares) if shares is not None else None,
+                "per_share": float((amount / shares).quantize(Decimal("0.0001"))) if shares else None,
+                "approximate": bool(shares is not None and approx),
+            }
+            rows.append(row)
+            m = months.setdefault(row["month"], {"month": row["month"], "label": f"{MONTHS[day.month - 1]} {day.year}",
+                                                 "total": ZERO, "payments": 0})
+            m["total"] += amount
+            m["payments"] += 1
+        return {
+            "year": year, "owner": owner or None,
+            "months": [{**m, "total": money(m["total"])} for m in sorted(months.values(), key=lambda m: m["month"], reverse=True)],
+            "rows": list(reversed(rows)),
+            "total": money(sum((Decimal(str(r["amount"])) for r in rows), ZERO)),
+            "approximate_rows": sum(1 for r in rows if r["approximate"]),
+        }
+
     # ==================================================================
     # Lists for the Transactions page
     # ==================================================================
@@ -541,6 +641,7 @@ class InvestmentService:
         securities = [{"symbol": r[0], "asset_type": r[1], "name": r[2], "quote_id": r[3]} for r in self.cur.fetchall()]
         return {
             "accounts": [{"category_id": a["category_id"], "name": a["name"], "kind": a["kind"],
+                          "beneficiary": a["beneficiary"],
                           "owner": owner_of(a["user_id"]), "tracks_holdings": a["tracks_holdings"],
                           "income_category_id": a["income_category_id"],
                           "held": held.get(a["category_id"], [])} for a in accounts.values()],
@@ -549,6 +650,80 @@ class InvestmentService:
                                     for a in accounts.values() if a["income_category_id"] and a["kind"] in HOLDINGS_KINDS],
             "securities": securities,
         }
+
+    def account_choices(self):
+        """For the "Add account" dialog: Savings categories not set up yet, plus the income and debt
+        categories an account can be linked to."""
+        self._auto_add_child_accounts()
+        self.cur.execute(
+            "SELECT c.id, c.name, c.type, c.user_id FROM budgets.categories c "
+            "WHERE c.type IN ('saving', 'income', 'debt') ORDER BY c.type, c.name"
+        )
+        rows = self.cur.fetchall()
+        linked = set(self._accounts())
+        return {
+            "kinds": list(ACCOUNT_KINDS),
+            "unlinked_savings": [{"id": r[0], "name": r[1], "owner": owner_of(r[3])}
+                                 for r in rows if r[2] == "saving" and r[0] not in linked],
+            "income_categories": [{"id": r[0], "name": r[1]} for r in rows if r[2] == "income"],
+            "debt_categories": [{"id": r[0], "name": r[1]} for r in rows if r[2] == "debt"],
+        }
+
+    def save_account(self, body):
+        """POST /saveInvestmentAccount. Sets up (or updates) a Savings category as an investment account.
+        {"category_id", "kind", "institution", "income_category_id", "debt_category_id", "beneficiary"}"""
+        if not isinstance(body, dict):
+            raise ApiError("account must be an object.")
+        category_id = parse_int(body.get("category_id"), "category_id", minimum=1)
+        self.cur.execute("SELECT type, name FROM budgets.categories WHERE id = %s", (category_id,))
+        row = self.cur.fetchone()
+        if row is None:
+            raise ApiError("That category does not exist.", 404)
+        if row[0] != "saving":
+            raise ApiError(f"{row[1]} is a {row[0]} category. Investment accounts are Savings categories.")
+        kind = body.get("kind")
+        if kind not in ACCOUNT_KINDS:
+            raise ApiError("Choose the account type.")
+
+        def linked(key, wanted_type, label):
+            value = body.get(key)
+            if value in (None, ""):
+                return None
+            linked_id = parse_int(value, key, minimum=1)
+            self.cur.execute("SELECT type FROM budgets.categories WHERE id = %s", (linked_id,))
+            r = self.cur.fetchone()
+            if r is None or r[0] != wanted_type:
+                raise ApiError(f"The {label} must be a {wanted_type} category.")
+            return linked_id
+
+        income_id = linked("income_category_id", "income", "interest / dividends category") \
+            if kind in ("brokerage", "crypto", "cash") else None
+        if income_id:
+            self.cur.execute(
+                "SELECT c.name FROM budgets.investment_accounts a JOIN budgets.categories c ON c.id = a.category_id "
+                "WHERE a.income_category_id = %s AND a.category_id <> %s", (income_id, category_id))
+            other = self.cur.fetchone()
+            if other:
+                raise ApiError(f"That interest / dividends category already belongs to {other[0]}. "
+                               "Create a separate income category for this account.")
+        debt_id = linked("debt_category_id", "debt", "loan") if kind == "property" else None
+        beneficiary = parse_text(body.get("beneficiary"), "beneficiary", 60, required=False) or None
+        if kind == "child" and not beneficiary:
+            raise ApiError("Enter the child's name.")
+        if kind != "child":
+            beneficiary = None
+        institution = parse_text(body.get("institution"), "institution", 100, required=False) or None
+        self.cur.execute(
+            "INSERT INTO budgets.investment_accounts "
+            "(category_id, kind, tracks_holdings, institution, income_category_id, debt_category_id, beneficiary) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (category_id) DO UPDATE SET "
+            "kind = EXCLUDED.kind, tracks_holdings = EXCLUDED.tracks_holdings, institution = EXCLUDED.institution, "
+            "income_category_id = EXCLUDED.income_category_id, debt_category_id = EXCLUDED.debt_category_id, "
+            "beneficiary = EXCLUDED.beneficiary, updated_at = CURRENT_TIMESTAMP",
+            (category_id, kind, kind in HOLDINGS_KINDS, institution, income_id, debt_id, beneficiary),
+        )
+        self.conn.commit()
+        return {"category_id": category_id, "kind": kind}
 
     # ==================================================================
     # Writing
